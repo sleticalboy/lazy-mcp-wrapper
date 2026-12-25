@@ -103,6 +103,10 @@ func (c Config) readCachedToolsList() (jsonrpc.Message, bool) {
 	if record.Version != cacheVersion || record.Key != info.Key || len(record.Result) == 0 {
 		return jsonrpc.Message{}, false
 	}
+	if _, incomplete := toolsListNextCursor(record.Result); incomplete {
+		_ = os.Remove(info.File)
+		return jsonrpc.Message{}, false
+	}
 	if !record.cacheScopeReusable() {
 		return jsonrpc.Message{}, false
 	}
@@ -117,6 +121,9 @@ func (c Config) writeCachedToolsList(result json.RawMessage) error {
 	info := c.CacheInfo()
 	if !info.Enabled {
 		return nil
+	}
+	if _, incomplete := toolsListNextCursor(result); incomplete {
+		return fmt.Errorf("refusing to cache incomplete tools/list page")
 	}
 	if err := os.MkdirAll(info.Dir, 0755); err != nil {
 		return err
@@ -164,6 +171,41 @@ func readCacheRecord(path string) (cacheRecord, bool) {
 type cacheMetadata struct {
 	TTLMS      *int64 `json:"ttlMs"`
 	CacheScope string `json:"cacheScope"`
+}
+
+func toolsListRequestCursor(params json.RawMessage) (json.RawMessage, bool) {
+	var request struct {
+		Cursor json.RawMessage `json:"cursor"`
+	}
+	if err := json.Unmarshal(params, &request); err != nil {
+		return nil, false
+	}
+	if absentJSONValue(request.Cursor) {
+		return nil, false
+	}
+	return request.Cursor, true
+}
+
+func toolsListNextCursor(result json.RawMessage) (json.RawMessage, bool) {
+	var response struct {
+		NextCursor json.RawMessage `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return nil, false
+	}
+	if absentJSONValue(response.NextCursor) {
+		return nil, false
+	}
+	return response.NextCursor, true
+}
+
+func absentJSONValue(value json.RawMessage) bool {
+	switch strings.TrimSpace(string(value)) {
+	case "", "null":
+		return true
+	default:
+		return false
+	}
 }
 
 func cacheMetadataFromResult(result json.RawMessage) cacheMetadata {
@@ -305,7 +347,7 @@ func RefreshToolsCache(ctx context.Context, cfg Config, logger *log.Logger) (Cac
 	}
 	defer client.close()
 
-	resp, release, err := client.call(ctx, "tools/list", mustRaw(map[string]any{}))
+	resp, release, err := callCompleteToolsList(ctx, client, mustRaw(map[string]any{}))
 	if err != nil {
 		return cfg.CacheInfo(), err
 	}

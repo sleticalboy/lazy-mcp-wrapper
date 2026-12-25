@@ -250,13 +250,16 @@ func (p *Proxy) handleRequest(ctx context.Context, msg jsonrpc.Message, onRealCl
 }
 
 func (p *Proxy) toolsList(ctx context.Context, msg jsonrpc.Message, onRealClient func(realBackend), afterWrite *func()) jsonrpc.Message {
+	if _, hasCursor := toolsListRequestCursor(msg.Params); hasCursor {
+		return p.forward(ctx, msg, onRealClient, afterWrite)
+	}
 	if cached, ok := p.cfg.readCachedToolsList(); ok {
 		cached.ID = msg.ID
 		p.log.Printf("tools/list cache hit name=%s", p.cfg.Name)
 		return cached
 	}
 
-	resp := p.forward(ctx, msg, onRealClient, afterWrite)
+	resp := p.forwardCompleteToolsList(ctx, msg, onRealClient, afterWrite)
 	if resp.Error == nil && len(resp.Result) > 0 {
 		if err := p.cfg.writeCachedToolsList(resp.Result); err != nil {
 			p.log.Printf("tools/list cache write failed name=%s error=%v", p.cfg.Name, err)
@@ -326,6 +329,103 @@ func (p *Proxy) forward(ctx context.Context, msg jsonrpc.Message, onRealClient f
 		resp.JSONRPC = "2.0"
 	}
 	return resp
+}
+
+func (p *Proxy) forwardCompleteToolsList(ctx context.Context, msg jsonrpc.Message, onRealClient func(realBackend), afterWrite *func()) jsonrpc.Message {
+	client, err := p.ensureReal(ctx)
+	if err != nil {
+		return jsonrpc.ErrorResponse(msg.ID, errInternal, err.Error())
+	}
+	onRealClient(client)
+
+	callCtx, cancel := context.WithTimeout(ctx, p.cfg.CallTimeout.Duration)
+	defer cancel()
+
+	resp, release, err := callCompleteToolsList(callCtx, client, msg.Params)
+	if err != nil {
+		return jsonrpc.ErrorResponse(msg.ID, errInternal, err.Error())
+	}
+	*afterWrite = release
+	resp.ID = msg.ID
+	if resp.JSONRPC == "" {
+		resp.JSONRPC = "2.0"
+	}
+	return resp
+}
+
+const maxToolsListPages = 100
+
+func callCompleteToolsList(ctx context.Context, client realBackend, params json.RawMessage) (jsonrpc.Message, func(), error) {
+	resp, release, err := client.call(ctx, "tools/list", params)
+	if err != nil {
+		return jsonrpc.Message{}, nil, err
+	}
+	if resp.Error != nil {
+		return resp, release, nil
+	}
+	cursor, paginated := toolsListNextCursor(resp.Result)
+	if !paginated {
+		return resp, release, nil
+	}
+	release()
+
+	pages := []json.RawMessage{resp.Result}
+	seenCursors := map[string]struct{}{}
+	for {
+		cursorKey := string(cursor)
+		if _, seen := seenCursors[cursorKey]; seen {
+			return jsonrpc.Message{}, nil, fmt.Errorf("tools/list pagination cursor repeated")
+		}
+		seenCursors[cursorKey] = struct{}{}
+		if len(pages) >= maxToolsListPages {
+			return jsonrpc.Message{}, nil, fmt.Errorf("tools/list pagination exceeded %d pages", maxToolsListPages)
+		}
+
+		next, nextRelease, err := client.call(ctx, "tools/list", mustRaw(map[string]any{"cursor": cursor}))
+		if err != nil {
+			return jsonrpc.Message{}, nil, err
+		}
+		if next.Error != nil {
+			return next, nextRelease, nil
+		}
+		pages = append(pages, next.Result)
+		nextCursor, more := toolsListNextCursor(next.Result)
+		if !more {
+			merged, err := mergeToolsListPages(pages)
+			if err != nil {
+				nextRelease()
+				return jsonrpc.Message{}, nil, err
+			}
+			next.Result = merged
+			return next, nextRelease, nil
+		}
+		nextRelease()
+		cursor = nextCursor
+	}
+}
+
+func mergeToolsListPages(pages []json.RawMessage) (json.RawMessage, error) {
+	merged := map[string]json.RawMessage{}
+	if err := json.Unmarshal(pages[0], &merged); err != nil {
+		return nil, fmt.Errorf("decode first tools/list page: %w", err)
+	}
+	tools := make([]json.RawMessage, 0)
+	for _, page := range pages {
+		var result struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
+		if err := json.Unmarshal(page, &result); err != nil {
+			return nil, fmt.Errorf("decode tools/list page: %w", err)
+		}
+		tools = append(tools, result.Tools...)
+	}
+	delete(merged, "nextCursor")
+	merged["tools"] = mustRaw(tools)
+	data, err := json.Marshal(merged)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (p *Proxy) ensureReal(ctx context.Context) (realBackend, error) {

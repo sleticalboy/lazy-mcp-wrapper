@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,6 +96,147 @@ func TestProxyToolsListCacheHitWithoutInitialize(t *testing.T) {
 	reader := jsonrpc.NewReader(&out)
 	resp := readResponse(t, reader, "tools/list")
 	assertToolNames(t, resp, []string{"cached"})
+}
+
+func TestProxyToolsListAggregatesPaginatedUpstream(t *testing.T) {
+	dir := t.TempDir()
+	fakePath := filepath.Join(dir, "fake-mcp")
+	buildFakeMCP(t, fakePath)
+
+	cfg := Config{
+		Name:           "fake",
+		Command:        fakePath,
+		Args:           []string{"--paginate-tools=pages"},
+		CacheDir:       t.TempDir(),
+		IdleTimeout:    Duration{Duration: time.Second},
+		StartupTimeout: Duration{Duration: 5 * time.Second},
+		CallTimeout:    Duration{Duration: 5 * time.Second},
+	}
+
+	var in bytes.Buffer
+	clientWriter := jsonrpc.NewWriter(&in)
+	writeRequest(t, clientWriter, 1, "tools/list", map[string]any{})
+
+	var out bytes.Buffer
+	proxy := NewProxy(cfg, log.New(testWriter{t: t}, "", 0))
+	if err := proxy.Run(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	reader := jsonrpc.NewReader(&out)
+	resp := readResponse(t, reader, "tools/list")
+	assertToolNames(t, resp, []string{"echo-page-1", "echo-page-2", "echo-page-3"})
+	var result struct {
+		NextCursor string `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if result.NextCursor != "" {
+		t.Fatalf("nextCursor = %q, want empty", result.NextCursor)
+	}
+}
+
+func TestProxyToolsListIgnoresIncompleteCachedPage(t *testing.T) {
+	dir := t.TempDir()
+	fakePath := filepath.Join(dir, "fake-mcp")
+	buildFakeMCP(t, fakePath)
+
+	cfg := Config{
+		Name:           "fake",
+		Command:        fakePath,
+		Args:           []string{"--paginate-tools=pages"},
+		CacheDir:       t.TempDir(),
+		IdleTimeout:    Duration{Duration: time.Second},
+		StartupTimeout: Duration{Duration: 5 * time.Second},
+		CallTimeout:    Duration{Duration: 5 * time.Second},
+	}
+	writeRawCacheRecord(t, cfg, cacheRecord{
+		Version:   cacheVersion,
+		Name:      cfg.Name,
+		Key:       cfg.CacheInfo().Key,
+		CreatedAt: time.Now(),
+		Result:    json.RawMessage(`{"tools":[{"name":"stale"}],"nextCursor":"8"}`),
+	})
+
+	var in bytes.Buffer
+	clientWriter := jsonrpc.NewWriter(&in)
+	writeRequest(t, clientWriter, 1, "tools/list", map[string]any{})
+
+	var out bytes.Buffer
+	proxy := NewProxy(cfg, log.New(testWriter{t: t}, "", 0))
+	if err := proxy.Run(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	reader := jsonrpc.NewReader(&out)
+	resp := readResponse(t, reader, "tools/list")
+	assertToolNames(t, resp, []string{"echo-page-1", "echo-page-2", "echo-page-3"})
+}
+
+func TestProxyToolsListCursorBypassesCache(t *testing.T) {
+	dir := t.TempDir()
+	fakePath := filepath.Join(dir, "fake-mcp")
+	buildFakeMCP(t, fakePath)
+
+	cfg := Config{
+		Name:           "fake",
+		Command:        fakePath,
+		Args:           []string{"--paginate-tools=pages"},
+		CacheDir:       t.TempDir(),
+		IdleTimeout:    Duration{Duration: time.Second},
+		StartupTimeout: Duration{Duration: 5 * time.Second},
+		CallTimeout:    Duration{Duration: 5 * time.Second},
+	}
+	if err := cfg.writeCachedToolsList(json.RawMessage(`{"tools":[{"name":"cached"}]}`)); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	var in bytes.Buffer
+	clientWriter := jsonrpc.NewWriter(&in)
+	writeRequest(t, clientWriter, 1, "tools/list", map[string]any{"cursor": "2"})
+
+	var out bytes.Buffer
+	proxy := NewProxy(cfg, log.New(testWriter{t: t}, "", 0))
+	if err := proxy.Run(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	reader := jsonrpc.NewReader(&out)
+	resp := readResponse(t, reader, "tools/list")
+	assertToolNames(t, resp, []string{"echo-page-3"})
+}
+
+func TestProxyToolsListPaginationLoopFails(t *testing.T) {
+	dir := t.TempDir()
+	fakePath := filepath.Join(dir, "fake-mcp")
+	buildFakeMCP(t, fakePath)
+
+	cfg := Config{
+		Name:           "fake",
+		Command:        fakePath,
+		Args:           []string{"--paginate-tools=loop"},
+		CacheDir:       t.TempDir(),
+		IdleTimeout:    Duration{Duration: time.Second},
+		StartupTimeout: Duration{Duration: 5 * time.Second},
+		CallTimeout:    Duration{Duration: 5 * time.Second},
+	}
+
+	var in bytes.Buffer
+	clientWriter := jsonrpc.NewWriter(&in)
+	writeRequest(t, clientWriter, 1, "tools/list", map[string]any{})
+
+	var out bytes.Buffer
+	proxy := NewProxy(cfg, log.New(testWriter{t: t}, "", 0))
+	if err := proxy.Run(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	reader := jsonrpc.NewReader(&out)
+	resp := readMessage(t, reader, "tools/list")
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "pagination cursor repeated") {
+		t.Fatalf("tools/list error = %#v, want pagination cursor repeated", resp.Error)
+	}
 }
 
 func TestProxyToolsListChangedNotificationInvalidatesCache(t *testing.T) {

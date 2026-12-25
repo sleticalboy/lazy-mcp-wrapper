@@ -64,6 +64,29 @@ func TestReadLegacyCachedToolsListRecord(t *testing.T) {
 	}
 }
 
+func TestCachedToolsListRejectsIncompletePage(t *testing.T) {
+	cfg := Config{Name: "fake", Command: "fake-mcp", CacheDir: t.TempDir()}
+	result := json.RawMessage(`{"tools":[{"name":"partial"}],"nextCursor":"8"}`)
+
+	if err := cfg.writeCachedToolsList(result); err == nil {
+		t.Fatal("writeCachedToolsList() incomplete page error = nil")
+	}
+	record := cacheRecord{
+		Version:   cacheVersion,
+		Name:      cfg.Name,
+		Key:       cfg.CacheInfo().Key,
+		CreatedAt: time.Now(),
+		Result:    result,
+	}
+	writeRawCacheRecord(t, cfg, record)
+	if _, ok := cfg.readCachedToolsList(); ok {
+		t.Fatal("readCachedToolsList() cache hit, want incomplete-page miss")
+	}
+	if _, err := os.Stat(cfg.CacheInfo().File); !os.IsNotExist(err) {
+		t.Fatalf("incomplete cache file should be removed, stat err=%v", err)
+	}
+}
+
 func TestCachedToolsListStoresMetadata(t *testing.T) {
 	cfg := Config{Name: "fake", Command: "fake-mcp", CacheDir: t.TempDir()}
 	result := json.RawMessage(`{"tools":[{"name":"echo"}],"ttlMs":60000,"cacheScope":"global"}`)

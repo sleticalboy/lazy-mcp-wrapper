@@ -17,19 +17,20 @@ import (
 func main() {
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	notifyToolsChanged := fs.Bool("notify-tools-changed", false, "send tools/list changed notification")
+	paginateTools := fs.String("paginate-tools", "", "paginate tools/list: pages or loop")
 	httpAddr := fs.String("http", "", "serve fake MCP over HTTP")
 	_ = fs.Parse(os.Args[1:])
 
 	if *httpAddr != "" {
-		if err := serveHTTP(*httpAddr, *notifyToolsChanged); err != nil {
+		if err := serveHTTP(*httpAddr, *notifyToolsChanged, *paginateTools); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
-	serveStdio(*notifyToolsChanged)
+	serveStdio(*notifyToolsChanged, *paginateTools)
 }
 
-func serveStdio(notifyToolsChanged bool) {
+func serveStdio(notifyToolsChanged bool, paginateTools string) {
 	reader := jsonrpc.NewReader(os.Stdin)
 	writer := jsonrpc.NewWriter(os.Stdout)
 
@@ -42,7 +43,7 @@ func serveStdio(notifyToolsChanged bool) {
 			continue
 		}
 
-		resp, notify := handleMessage(msg, notifyToolsChanged)
+		resp, notify := handleMessage(msg, notifyToolsChanged, paginateTools)
 		_ = writer.Write(resp)
 		if notify != nil {
 			_ = writer.Write(*notify)
@@ -50,7 +51,7 @@ func serveStdio(notifyToolsChanged bool) {
 	}
 }
 
-func serveHTTP(addr string, notifyToolsChanged bool) error {
+func serveHTTP(addr string, notifyToolsChanged bool, paginateTools string) error {
 	sessions := httpSessions{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +101,7 @@ func serveHTTP(addr string, notifyToolsChanged bool) error {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		resp, notify := handleMessage(msg, notifyToolsChanged)
+		resp, notify := handleMessage(msg, notifyToolsChanged, paginateTools)
 		ch <- resp
 		if notify != nil {
 			ch <- *notify
@@ -122,7 +123,7 @@ func serveHTTP(addr string, notifyToolsChanged bool) error {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		resp, notify := handleMessage(msg, notifyToolsChanged)
+		resp, notify := handleMessage(msg, notifyToolsChanged, paginateTools)
 		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
 			flusher, ok := w.(http.Flusher)
 			if !ok {
@@ -142,7 +143,7 @@ func serveHTTP(addr string, notifyToolsChanged bool) error {
 	return http.ListenAndServe(addr, mux)
 }
 
-func handleMessage(msg jsonrpc.Message, notifyToolsChanged bool) (jsonrpc.Message, *jsonrpc.Message) {
+func handleMessage(msg jsonrpc.Message, notifyToolsChanged bool, paginateTools string) (jsonrpc.Message, *jsonrpc.Message) {
 	switch msg.Method {
 	case "initialize":
 		return jsonrpc.Response(msg.ID, map[string]any{
@@ -156,7 +157,7 @@ func handleMessage(msg jsonrpc.Message, notifyToolsChanged bool) (jsonrpc.Messag
 			},
 		}), nil
 	case "tools/list":
-		resp := jsonrpc.Response(msg.ID, map[string]any{
+		result := map[string]any{
 			"tools": []map[string]any{
 				{
 					"name":        "echo",
@@ -164,7 +165,27 @@ func handleMessage(msg jsonrpc.Message, notifyToolsChanged bool) (jsonrpc.Messag
 					"inputSchema": map[string]any{"type": "object"},
 				},
 			},
-		})
+		}
+		if paginateTools != "" {
+			var params struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			tool := func(name string) map[string]any {
+				return map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}}
+			}
+			switch {
+			case params.Cursor == "":
+				result = map[string]any{"tools": []map[string]any{tool("echo-page-1"), tool("echo-page-2")}, "nextCursor": "2"}
+			case params.Cursor == "2" && paginateTools == "pages":
+				result = map[string]any{"tools": []map[string]any{tool("echo-page-3")}}
+			case params.Cursor == "2" && paginateTools == "loop":
+				result = map[string]any{"tools": []map[string]any{tool("echo-page-3")}, "nextCursor": "2"}
+			default:
+				return jsonrpc.ErrorResponse(msg.ID, -32602, "invalid cursor"), nil
+			}
+		}
+		resp := jsonrpc.Response(msg.ID, result)
 		if notifyToolsChanged {
 			notify := jsonrpc.Message{
 				JSONRPC: "2.0",
