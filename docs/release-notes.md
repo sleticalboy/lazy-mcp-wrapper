@@ -1,5 +1,10 @@
 # Release Notes
 
+## v0.5.5
+
+- Fixed paginated `tools/list` handling so clients receive the complete aggregated tool list instead of a partial first page with an exposed `nextCursor`.
+- Cursor-specific `tools/list` requests now bypass the cache, incomplete cached pages are invalidated, and repeated upstream cursors fail fast instead of looping forever.
+
 ## v0.5.4
 
 - Enhanced `setup status` to report client/daemon mismatches such as `missing daemon wrapper: context7`.
